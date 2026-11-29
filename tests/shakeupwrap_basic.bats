@@ -220,3 +220,36 @@ roundtrip_file() {
     [ "$status" -ne 0 ]
     [ ! -e "$out" ]
 }
+
+@test "pipe chaining encrypt into decrypt (empty, small, multi-chunk)" {
+    local size name pt key out
+    for spec in "empty:0" "small:12345" "multichunk:$((9 * MB + 123))"; do
+        name="${spec%%:*}"
+        size="${spec##*:}"
+        pt="$TEST_TMPDIR/pipe_${name}.pt"
+        key="$TEST_TMPDIR/pipe_${name}.key"
+        out="$TEST_TMPDIR/pipe_${name}.out"
+
+        make_file "$pt" "$size"
+
+        cat "$pt" | "$SUW_BIN" -e -k "$key" | "$SUW_BIN" -d -k "$key" > "$out"
+
+        [ -f "$key" ]
+        [ "$(stat -c '%s' "$key")" -eq 64 ]
+        cmp "$pt" "$out"
+    done
+}
+
+@test "pipe chaining fails cleanly when key file already exists" {
+    local pt="$TEST_TMPDIR/pipe_exist.pt"
+    local key="$TEST_TMPDIR/pipe_exist.key"
+    local out="$TEST_TMPDIR/pipe_exist.out"
+
+    printf 'hello' > "$pt"
+    printf 'existing' > "$key"
+
+    run bash -o pipefail -c 'cat "$1" | "$2" -e -k "$3" | "$2" -d -k "$3" > "$4"' \
+        _ "$pt" "$SUW_BIN" "$key" "$out"
+    [ "$status" -ne 0 ]
+    [[ "$(cat "$key")" == "existing" ]]
+}

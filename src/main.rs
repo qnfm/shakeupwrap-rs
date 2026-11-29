@@ -109,6 +109,7 @@ fn reader_loop(
     read_cap: usize,
     is_decrypt: bool,
     work_tx: Sender<Job>,
+    permits_rx: Receiver<()>,
     stop: &AtomicBool,
     err: &Mutex<Option<String>>,
 ) {
@@ -128,6 +129,9 @@ fn reader_loop(
             stop.store(true, Ordering::Release);
             return;
         }
+        if permits_rx.recv().is_err() || stop.load(Ordering::Acquire) {
+            return;
+        }
         // Empty plaintext: one empty final chunk.
         cur.clear();
         let _ = work_tx.send(Job {
@@ -138,23 +142,39 @@ fn reader_loop(
         return;
     }
     cur.truncate(cur_len);
+    let mut eof = cur_len < read_cap;
 
     let mut index: u64 = 0;
     loop {
         if stop.load(Ordering::Acquire) {
             return;
         }
+        if permits_rx.recv().is_err() {
+            return; // writer done or failed
+        }
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
 
-        let mut next = vec![0u8; read_cap];
-        let next_len = match read_full(&mut input, &mut next) {
-            Ok(n) => n,
-            Err(e) => {
-                set_err(err, format!("input read failed: {e}"));
-                stop.store(true, Ordering::Release);
-                return;
+        let (is_final, next_chunk) = if eof {
+            (true, None)
+        } else {
+            let mut next = vec![0u8; read_cap];
+            let next_len = match read_full(&mut input, &mut next) {
+                Ok(n) => n,
+                Err(e) => {
+                    set_err(err, format!("input read failed: {e}"));
+                    stop.store(true, Ordering::Release);
+                    return;
+                }
+            };
+            if next_len == 0 {
+                (true, None)
+            } else {
+                next.truncate(next_len);
+                (false, Some((next, next_len < read_cap)))
             }
         };
-        let is_final = next_len == 0;
 
         if is_decrypt {
             if let Err(msg) = validate_dec(cur.len(), is_final, index) {
@@ -177,11 +197,13 @@ fn reader_loop(
         }
         index += 1;
 
-        if is_final {
-            return;
+        match next_chunk {
+            None => return,
+            Some((next, next_eof)) => {
+                cur = next;
+                eof = next_eof;
+            }
         }
-        next.truncate(next_len);
-        cur = next;
     }
 }
 
@@ -231,6 +253,7 @@ fn worker_loop(
 /// or first error; keeps draining the channel so workers never block.
 fn writer_loop(
     res_rx: Receiver<Res>,
+    mut permits_tx: Option<Sender<()>>,
     out: &mut dyn Write,
     stop: &AtomicBool,
     err: &Mutex<Option<String>>,
@@ -240,24 +263,36 @@ fn writer_loop(
     let mut draining = false;
 
     for item in res_rx.iter() {
+        if draining {
+            continue;
+        }
         buf.insert(item.index, (item.is_final, item.out));
         while let Some((is_final, out_chunk)) = buf.remove(&next) {
-            if !draining {
-                match out_chunk {
-                    Err(()) => {
-                        set_err(err, "Authentication failed".into());
+            match out_chunk {
+                Err(()) => {
+                    set_err(err, "Authentication failed".into());
+                    stop.store(true, Ordering::Release);
+                    draining = true;
+                    permits_tx = None;
+                    buf.clear();
+                    break;
+                }
+                Ok(data) => {
+                    if let Err(e) = out.write_all(&data) {
+                        set_err(err, format!("output write failed: {e}"));
                         stop.store(true, Ordering::Release);
                         draining = true;
-                    }
-                    Ok(data) => {
-                        if let Err(e) = out.write_all(&data) {
-                            set_err(err, format!("output write failed: {e}"));
-                            stop.store(true, Ordering::Release);
-                            draining = true;
-                        } else if is_final {
-                            stop.store(true, Ordering::Release);
-                            draining = true; // done; keep draining the channel
-                        }
+                        permits_tx = None;
+                        buf.clear();
+                        break;
+                    } else if is_final {
+                        stop.store(true, Ordering::Release);
+                        draining = true; // done; keep draining the channel
+                        permits_tx = None;
+                        buf.clear();
+                        break;
+                    } else if let Some(ref ptx) = permits_tx {
+                        let _ = ptx.try_send(());
                     }
                 }
             }
@@ -277,16 +312,23 @@ fn run_pipeline(
         .map(|n| n.get())
         .unwrap_or(4);
     let cap = nthreads.max(2);
+    // Bound total in-flight chunks across queues, workers, and writer reorder
+    // buffer so a lagging worker cannot cause unbounded memory growth.
+    let max_inflight = (cap * 2).max(4);
     let read_cap = if is_decrypt { ENC_CHUNK } else { CHUNK };
 
     let (work_tx, work_rx) = bounded::<Job>(cap);
     let (res_tx, res_rx) = bounded::<Res>(cap);
+    let (permits_tx, permits_rx) = bounded::<()>(max_inflight);
+    for _ in 0..max_inflight {
+        permits_tx.send(()).unwrap();
+    }
     let stop = AtomicBool::new(false);
     let err: Mutex<Option<String>> = Mutex::new(None);
 
     thread::scope(|s| {
         // Reader owns the input and the sending end of the work channel.
-        s.spawn(|| reader_loop(input, read_cap, is_decrypt, work_tx, &stop, &err));
+        s.spawn(|| reader_loop(input, read_cap, is_decrypt, work_tx, permits_rx, &stop, &err));
 
         // Worker pool.
         for _ in 0..nthreads {
@@ -299,7 +341,7 @@ fn run_pipeline(
         drop(res_tx);
 
         // Writer runs on this thread.
-        writer_loop(res_rx, out, &stop, &err);
+        writer_loop(res_rx, Some(permits_tx), out, &stop, &err);
     });
 
     match err.into_inner().unwrap() {
@@ -357,13 +399,30 @@ impl Output {
         match self {
             Output::Stdout(mut w) => w.flush().map_err(|e| format!("output flush failed: {e}")),
             Output::File {
-                mut w,
+                w,
                 tmp,
                 final_path,
             } => {
-                w.flush().map_err(|e| format!("output flush failed: {e}"))?;
-                drop(w);
-                std::fs::rename(&tmp, &final_path).map_err(|e| format!("output rename failed: {e}"))
+                let f = match w.into_inner() {
+                    Ok(f) => f,
+                    Err(e) => {
+                        let err = format!("output flush failed: {}", e.error());
+                        drop(e);
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(err);
+                    }
+                };
+                if let Err(e) = f.sync_all() {
+                    drop(f);
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(format!("output sync failed: {e}"));
+                }
+                drop(f);
+                if let Err(e) = std::fs::rename(&tmp, &final_path) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(format!("output rename failed: {e}"));
+                }
+                Ok(())
             }
         }
     }
@@ -383,21 +442,61 @@ impl Output {
 fn create_key(path: &str) -> Result<[u8; KEY_SIZE], String> {
     let mut key = [0u8; KEY_SIZE];
     random_bytes(&mut key).map_err(|e| format!("entropy failure: {e}"))?;
+
+    // Write the complete key to a sibling temp file and publish atomically via
+    // hard_link so concurrent readers (e.g. `cli -e -k key | cli -d -k key`)
+    // never observe a partial key and an existing key is never overwritten.
+    let tmp = PathBuf::from(format!("{path}.suwkeytmp.{}", std::process::id()));
     let mut f = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(path)
-        .map_err(|e| {
-            if e.kind() == io::ErrorKind::AlreadyExists {
-                "Key file already exists".to_string()
-            } else {
-                format!("cannot create key file: {e}")
-            }
-        })?;
-    f.write_all(&key)
-        .map_err(|e| format!("key write failed: {e}"))?;
-    Ok(key)
+        .open(&tmp)
+        .map_err(|e| format!("cannot create key file: {e}"))?;
+    if let Err(e) = f.write_all(&key).and_then(|()| f.flush()) {
+        drop(f);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("key write failed: {e}"));
+    }
+    drop(f);
+
+    match std::fs::hard_link(&tmp, path) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&tmp);
+            Ok(key)
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(&tmp);
+            Err("Key file already exists".to_string())
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            let _ = std::fs::remove_file(&tmp);
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .map_err(|e| {
+                    if e.kind() == io::ErrorKind::AlreadyExists {
+                        "Key file already exists".to_string()
+                    } else {
+                        format!("cannot create key file: {e}")
+                    }
+                })?;
+            f.write_all(&key)
+                .map_err(|e| format!("key write failed: {e}"))?;
+            Ok(key)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(format!("cannot create key file: {e}"))
+        }
+    }
 }
 
 fn read_key(path: &str) -> Result<[u8; KEY_SIZE], String> {
@@ -485,7 +584,10 @@ fn encrypt(args: &Args) -> Result<(), String> {
         return Err(format!("entropy failure: {e}"));
     }
 
-    if let Err(e) = out.writer().write_all(&salt) {
+    if let Err(e) = {
+        let w = out.writer();
+        w.write_all(&salt).and_then(|()| w.flush())
+    } {
         out.abort();
         return Err(format!("output write failed: {e}"));
     }
@@ -508,15 +610,18 @@ fn encrypt(args: &Args) -> Result<(), String> {
 
 fn decrypt(args: &Args) -> Result<(), String> {
     let key_path = args.key.as_ref().unwrap();
-    let key = read_key(key_path)?;
-    let base = DWrap::new(&key, TAGLEN as u32, RHO, CAPACITY);
 
+    // Read the salt header before opening the key file so direct pipe chaining
+    // (`cli -e -k key | cli -d -k key`) synchronizes naturally: `-e` atomically
+    // publishes the key file before writing and flushing the salt.
     let mut input = BufReader::new(io::stdin());
     let mut salt = [0u8; SALT_SIZE];
     let n = read_full(&mut input, &mut salt).map_err(|e| format!("input read failed: {e}"))?;
+    let key = read_key(key_path)?;
     if n != SALT_SIZE {
         return Err("Invalid ciphertext".into());
     }
+    let base = DWrap::new(&key, TAGLEN as u32, RHO, CAPACITY);
 
     let mut out = Output::create(&args.output)?;
     let r = run_pipeline(input, out.writer(), &base, &salt, true);
@@ -548,5 +653,96 @@ fn main() {
     if let Err(e) = res {
         eprintln!("Error: {e}");
         exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Reader that returns `first`, then EOF (`Ok(0)`), and would yield `after_eof`
+    /// if a caller erroneously kept reading past EOF (simulating a growing file or TTY).
+    struct TrailingAfterEofReader {
+        first: Vec<u8>,
+        after_eof: Vec<u8>,
+        stage: u8,
+        pos: usize,
+    }
+
+    impl Read for TrailingAfterEofReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.stage {
+                0 => {
+                    let rem = &self.first[self.pos..];
+                    if rem.is_empty() {
+                        self.stage = 1;
+                        self.pos = 0;
+                        return Ok(0);
+                    }
+                    let n = rem.len().min(buf.len());
+                    buf[..n].copy_from_slice(&rem[..n]);
+                    self.pos += n;
+                    Ok(n)
+                }
+                1 => {
+                    let rem = &self.after_eof[self.pos..];
+                    if rem.is_empty() {
+                        return Ok(0);
+                    }
+                    let n = rem.len().min(buf.len());
+                    buf[..n].copy_from_slice(&rem[..n]);
+                    self.pos += n;
+                    Ok(n)
+                }
+                _ => Ok(0),
+            }
+        }
+    }
+
+    #[test]
+    fn pipeline_stops_at_first_eof_and_produces_valid_ciphertext() {
+        let key = [0x42u8; KEY_SIZE];
+        let salt = [0x11u8; SALT_SIZE];
+        let base = DWrap::new(&key, TAGLEN as u32, RHO, CAPACITY);
+
+        let first = b"hello before eof".to_vec();
+        let reader = TrailingAfterEofReader {
+            first: first.clone(),
+            after_eof: b"extra bytes appended after eof".to_vec(),
+            stage: 0,
+            pos: 0,
+        };
+
+        let mut ct = Vec::new();
+        run_pipeline(reader, &mut ct, &base, &salt, false).expect("encrypt failed");
+
+        let mut pt = Vec::new();
+        run_pipeline(&ct[..], &mut pt, &base, &salt, true).expect("decrypt failed");
+        assert_eq!(pt, first);
+    }
+
+    #[test]
+    fn pipeline_multi_chunk_roundtrip_and_midstream_auth_failure() {
+        let key = [0x24u8; KEY_SIZE];
+        let salt = [0x99u8; SALT_SIZE];
+        let base = DWrap::new(&key, TAGLEN as u32, RHO, CAPACITY);
+
+        // 3 full chunks + tail to exercise multi-threaded ordering and permit reuse.
+        let total = CHUNK * 3 + 12345;
+        let pt: Vec<u8> = (0..total).map(|i| (i.wrapping_mul(31) & 0xff) as u8).collect();
+
+        let mut ct = Vec::new();
+        run_pipeline(&pt[..], &mut ct, &base, &salt, false).expect("encrypt failed");
+
+        let mut out = Vec::new();
+        run_pipeline(&ct[..], &mut out, &base, &salt, true).expect("decrypt failed");
+        assert_eq!(out, pt);
+
+        // Corrupt a byte in chunk 1 and ensure decryption fails cleanly without deadlock.
+        ct[ENC_CHUNK + 100] ^= 0x01;
+        let mut bad_out = Vec::new();
+        let err = run_pipeline(&ct[..], &mut bad_out, &base, &salt, true)
+            .expect_err("expected authentication failure");
+        assert_eq!(err, "Authentication failed");
     }
 }

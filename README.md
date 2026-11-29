@@ -60,7 +60,12 @@ shakeupwrap-rs -d -k KEYFILE [-o OUTFILE] < ciphertext
 ```
 
 Input is read from stdin; output goes to stdout unless `-o` is given. The key
-file is created on encryption (it must not already exist) and read on decryption.
+file is created atomically on encryption (it must not already exist) and read on
+decryption. Direct pipeline chaining works out of the box:
+
+```sh
+cat file | shakeupwrap-rs -e -k KEYFILE | shakeupwrap-rs -d -k KEYFILE
+```
 
 ## Tests
 

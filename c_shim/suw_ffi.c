@@ -13,6 +13,15 @@ size_t suw_dwrap_size(void)
     return sizeof(KeccakWidth1600_DWrapInstance);
 }
 
+size_t suw_dwrap_align(void)
+{
+    struct align_probe {
+        char c;
+        KeccakWidth1600_DWrapInstance x;
+    };
+    return offsetof(struct align_probe, x);
+}
+
 void suw_dwrap_init(void *D, const uint8_t *k, unsigned int klen,
                     unsigned int taglen, unsigned int rho, unsigned int c)
 {
