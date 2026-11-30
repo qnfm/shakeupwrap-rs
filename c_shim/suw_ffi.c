@@ -25,7 +25,7 @@ size_t suw_dwrap_align(void)
 void suw_dwrap_init(void *D, const uint8_t *k, unsigned int klen,
                     unsigned int taglen, unsigned int rho, unsigned int c)
 {
-    SHAKE_Wrap_Initialize((KeccakWidth1600_DWrapInstance *)D, k, klen, taglen, rho, c);
+    SHAKE_Wrap_Initialize((KeccakWidth1600_DWrapInstance *)D, rho, c, taglen, k, klen);
 }
 
 void suw_dwrap_clone(void *dst, const void *src)

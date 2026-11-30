@@ -972,7 +972,7 @@ suw_result_t encrypt_stream(FILE *input, const char *output_path, const char *ke
     }
 
     KeccakWidth1600_DWrapInstance dww;
-    SHAKE_Wrap_Initialize(&dww, key, sizeof(key), SUW_TAGLEN, SUW_RHO, SUW_CAPACITY);
+    SHAKE_Wrap_Initialize(&dww, SUW_RHO, SUW_CAPACITY, SUW_TAGLEN, key, sizeof(key));
 
     result = suw_run_pipeline(input, &output, &dww, salt, 0);
 
@@ -1028,7 +1028,7 @@ suw_result_t decrypt_stream(FILE *input, const char *output_path, const char *ke
     }
 
     KeccakWidth1600_DWrapInstance dwu;
-    SHAKE_Wrap_Initialize(&dwu, key, sizeof(key), SUW_TAGLEN, SUW_RHO, SUW_CAPACITY);
+    SHAKE_Wrap_Initialize(&dwu, SUW_RHO, SUW_CAPACITY, SUW_TAGLEN, key, sizeof(key));
 
     result = suw_run_pipeline(input, &output, &dwu, salt, 1);
 

@@ -27,11 +27,13 @@ if [[ ! -x "$RUST_BIN" ]]; then
 fi
 
 echo "Building C reference (XKCP_TARGET=$XKCP_TARGET) ..."
-make -C "$here/cref" XKCP_TARGET="$XKCP_TARGET" >/dev/null
+make -C "$here/cref" XKCP_TARGET="$XKCP_TARGET" all cref-kat >/dev/null
 CREF="$here/cref/cref"
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
+
+python3 "$root/tests/kat/check_cli.py" "$RUST_BIN" "$here/cref/cref-kat" "$work"
 
 # Sizes: empty, tiny, sub-chunk, exact chunk, chunk+1, two chunks+1.
 CHUNK=$((4 * 1024 * 1024))

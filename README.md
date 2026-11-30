@@ -88,6 +88,31 @@ cargo build --release
 ./tests/interop/run_interop.sh
 ```
 
+`cargo test --release --locked salted_file_known_answers` also checks the
+frozen `tests/kat/vectors.txt` shared with `shakeupwrap-c`'s `parallel_pipe`
+format. The public test key is `00..3f`, the salt is `80..9f`, and plaintext
+byte `i` is `i % 251`. Each row gives the decimal plaintext length and either
+the entire wire output in hex (plaintext shorter than 32 bytes) or its SHA-256
+digest. The 180 lengths are 0–17, every offset −8 through +1 around each
+power of two from 32 through 1,048,576, and 4 MiB and 4 MiB + 1. The last two
+distinguish exact-final from non-final chunks. These values were generated with the C reference; CI compares
+against them rather than regenerating them. The interop suite also checks the
+release CLI: `-d` must decrypt all KAT-checked ciphertexts, and `-e`
+must match the C reference byte for byte when it replays the Rust-generated
+key and salt. Only the test reference can replay entropy.
+
+The x86-64 CI job also runs `tests/kat/large.py` against
+`tests/kat/large-vectors.txt`. These 108 additional SHA-256 answers cover
+offsets −8 through +1 around `2^21` through `2^31`, excluding the two
+4 MiB cases already in the fast suite. Across both suites there are **288
+distinct lengths**; the largest is 2,147,483,649 bytes. To run locally after
+the interop test, use a disk-backed temporary directory with at least 5 GiB
+free:
+
+```sh
+TMPDIR="$PWD/target" python3 tests/kat/large.py tests/interop/cref/cref-kat target/release/shakeupwrap-rs --replay
+```
+
 ### CI
 
 `.github/workflows/ci.yml` builds, runs the conformance suite, and runs the

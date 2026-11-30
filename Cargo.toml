@@ -16,3 +16,9 @@ cc = "1"
 
 [profile.release]
 opt-level = 3
+
+[lints.rust]
+unexpected_cfgs = { level = "allow", check-cfg = ['cfg(kani)', 'cfg(shuttle)'] }
+
+[dev-dependencies]
+shuttle = "0.9"
