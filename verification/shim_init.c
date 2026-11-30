@@ -6,6 +6,8 @@
 static KeccakWidth1600_DWrapInstance instance;
 static uint8_t key[64];
 static unsigned int len, tag, rate, capacity, calls;
+static int status;
+extern int nondet_int(void);
 extern unsigned int nondet_uint(void);
 
 int SHAKE_Wrap_Initialize(KeccakWidth1600_DWrapInstance *d, unsigned int rho,
@@ -15,7 +17,7 @@ int SHAKE_Wrap_Initialize(KeccakWidth1600_DWrapInstance *d, unsigned int rho,
     assert(d == &instance && k == key);
     assert(rho == rate && c == capacity && taglen == tag && klen == len);
     ++calls;
-    return 0;
+    return status;
 }
 
 int main(void)
@@ -24,6 +26,8 @@ int main(void)
     tag = nondet_uint();
     rate = nondet_uint();
     capacity = nondet_uint();
-    suw_dwrap_init(&instance, key, len, tag, rate, capacity);
+    status = nondet_int();
+    int result = suw_dwrap_init(&instance, key, len, tag, rate, capacity);
+    assert(result == status);
     assert(calls == 1);
 }

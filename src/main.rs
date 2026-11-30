@@ -22,10 +22,10 @@ use crossbeam_channel::{bounded, Receiver, Sender};
 #[cfg(shuttle)]
 use shim::{bounded, Receiver, Sender};
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use tempfile::NamedTempFile;
 use std::process::exit;
 use std::sync::atomic::Ordering;
 #[cfg(not(shuttle))]
@@ -687,14 +687,28 @@ fn run_pipeline_with(
 }
 
 // ---------------------------------------------------------------------------
-// Atomic output (temp file + rename), like the C tool
+// File publication
 // ---------------------------------------------------------------------------
+
+fn staged_file(path: &Path) -> io::Result<NamedTempFile> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    NamedTempFile::new_in(parent.unwrap_or(Path::new(".")))
+}
+
+fn publish(file: NamedTempFile, path: &Path, kind: &str) -> Result<(), String> {
+    file.persist_noclobber(path).map(|_| ()).map_err(|e| {
+        if e.error.kind() == io::ErrorKind::AlreadyExists {
+            format!("{kind} file already exists")
+        } else {
+            format!("cannot publish {kind} file: {}", e.error)
+        }
+    })
+}
 
 enum Output {
     Stdout(BufWriter<io::Stdout>),
     File {
-        w: BufWriter<File>,
-        tmp: PathBuf,
+        w: BufWriter<NamedTempFile>,
         final_path: PathBuf,
     },
 }
@@ -705,19 +719,15 @@ impl Output {
             None => Ok(Output::Stdout(BufWriter::new(io::stdout()))),
             Some(p) => {
                 let final_path = PathBuf::from(p);
-                if final_path.exists() {
-                    return Err("Output file already exists".into());
+                match final_path.symlink_metadata() {
+                    Ok(_) => return Err("Output file already exists".into()),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(format!("cannot inspect output: {e}")),
                 }
-                let tmp = PathBuf::from(format!("{p}.suwtmp.{}", std::process::id()));
-                let f = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&tmp)
+                let f = staged_file(&final_path)
                     .map_err(|e| format!("cannot create output: {e}"))?;
                 Ok(Output::File {
                     w: BufWriter::new(f),
-                    tmp,
                     final_path,
                 })
             }
@@ -734,39 +744,13 @@ impl Output {
     fn commit(self) -> Result<(), String> {
         match self {
             Output::Stdout(mut w) => w.flush().map_err(|e| format!("output flush failed: {e}")),
-            Output::File {
-                w,
-                tmp,
-                final_path,
-            } => {
-                let f = match w.into_inner() {
-                    Ok(f) => f,
-                    Err(e) => {
-                        let err = format!("output flush failed: {}", e.error());
-                        drop(e);
-                        let _ = std::fs::remove_file(&tmp);
-                        return Err(err);
-                    }
-                };
-                if let Err(e) = f.sync_all() {
-                    drop(f);
-                    let _ = std::fs::remove_file(&tmp);
-                    return Err(format!("output sync failed: {e}"));
-                }
-                drop(f);
-                if let Err(e) = std::fs::rename(&tmp, &final_path) {
-                    let _ = std::fs::remove_file(&tmp);
-                    return Err(format!("output rename failed: {e}"));
-                }
-                Ok(())
+            Output::File { w, final_path } => {
+                let f = w.into_inner()
+                    .map_err(|e| format!("output flush failed: {}", e.error()))?;
+                f.as_file().sync_all()
+                    .map_err(|e| format!("output sync failed: {e}"))?;
+                publish(f, &final_path, "Output")
             }
-        }
-    }
-
-    fn abort(self) {
-        if let Output::File { w, tmp, .. } = self {
-            drop(w);
-            let _ = std::fs::remove_file(&tmp);
         }
     }
 }
@@ -779,71 +763,29 @@ fn create_key(path: &str) -> Result<[u8; KEY_SIZE], String> {
     let mut key = [0u8; KEY_SIZE];
     random_bytes(&mut key).map_err(|e| format!("entropy failure: {e}"))?;
 
-    // Write the complete key to a sibling temp file and publish atomically via
-    // hard_link so concurrent readers (e.g. `cli -e -k key | cli -d -k key`)
-    // never observe a partial key and an existing key is never overwritten.
-    let tmp = PathBuf::from(format!("{path}.suwkeytmp.{}", std::process::id()));
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
+    let path = Path::new(path);
+    let mut f = staged_file(path)
         .map_err(|e| format!("cannot create key file: {e}"))?;
-    if let Err(e) = f.write_all(&key).and_then(|()| f.flush()) {
-        drop(f);
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("key write failed: {e}"));
-    }
-    drop(f);
-
-    match std::fs::hard_link(&tmp, path) {
-        Ok(()) => {
-            let _ = std::fs::remove_file(&tmp);
-            Ok(key)
-        }
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            let _ = std::fs::remove_file(&tmp);
-            Err("Key file already exists".to_string())
-        }
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied
-            ) =>
-        {
-            let _ = std::fs::remove_file(&tmp);
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(path)
-                .map_err(|e| {
-                    if e.kind() == io::ErrorKind::AlreadyExists {
-                        "Key file already exists".to_string()
-                    } else {
-                        format!("cannot create key file: {e}")
-                    }
-                })?;
-            f.write_all(&key)
-                .map_err(|e| format!("key write failed: {e}"))?;
-            Ok(key)
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(format!("cannot create key file: {e}"))
-        }
-    }
+    f.write_all(&key).map_err(|e| format!("key write failed: {e}"))?;
+    publish(f, path, "Key")?;
+    Ok(key)
 }
 
 fn read_key(path: &str) -> Result<[u8; KEY_SIZE], String> {
-    let data = std::fs::read(path).map_err(|e| {
+    let file = File::open(path).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
             "Key file does not exist".to_string()
         } else {
             format!("cannot read key file: {e}")
         }
     })?;
-    parse_key(&data)
+    read_key_bytes(file)
+}
+
+fn read_key_bytes(mut file: impl Read) -> Result<[u8; KEY_SIZE], String> {
+    let mut data = [0; KEY_SIZE + 1];
+    let n = read_full(&mut file, &mut data).map_err(|e| format!("cannot read key file: {e}"))?;
+    parse_key(&data[..n])
 }
 
 // ---------------------------------------------------------------------------
@@ -931,29 +873,17 @@ fn encrypt(args: &Args) -> Result<(), String> {
     // Open output before creating the key, so an existing output fails cleanly.
     let mut out = Output::create(&args.output)?;
 
-    let (key, salt) = match write_header(out.writer(), || create_key(key_path), random_bytes) {
-        Ok(header) => header,
-        Err(e) => {
-            out.abort();
-            return Err(e);
-        }
-    };
-    let base = DWrap::new(&key, TAGLEN as u32, RHO, CAPACITY);
+    let (key, salt) = write_header(out.writer(), || create_key(key_path), random_bytes)?;
+    let base = DWrap::new(&key, TAGLEN as u32, RHO, CAPACITY)?;
 
-    let r = run_pipeline(
+    run_pipeline(
         BufReader::new(io::stdin()),
         out.writer(),
         &base,
         &salt,
         false,
-    );
-    match r {
-        Ok(()) => out.commit(),
-        Err(e) => {
-            out.abort();
-            Err(e)
-        }
-    }
+    )?;
+    out.commit()
 }
 
 fn decrypt(args: &Args) -> Result<(), String> {
@@ -964,17 +894,11 @@ fn decrypt(args: &Args) -> Result<(), String> {
     // publishes the key file before writing and flushing the salt.
     let mut input = BufReader::new(io::stdin());
     let (key, salt) = read_header(&mut input, || read_key(key_path))?;
-    let base = DWrap::new(&key, TAGLEN as u32, RHO, CAPACITY);
+    let base = DWrap::new(&key, TAGLEN as u32, RHO, CAPACITY)?;
 
     let mut out = Output::create(&args.output)?;
-    let r = run_pipeline(input, out.writer(), &base, &salt, true);
-    match r {
-        Ok(()) => out.commit(),
-        Err(e) => {
-            out.abort();
-            Err(e)
-        }
-    }
+    run_pipeline(input, out.writer(), &base, &salt, true)?;
+    out.commit()
 }
 
 fn main() {
@@ -1004,6 +928,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn xkcp_rejection_does_not_yield_a_usable_instance() {
+        let bad = DWrap::new(&[0; KEY_SIZE], TAGLEN as u32, RHO, 0);
+        assert_eq!(bad.err(), Some("XKCP rejected DWrap initialization"));
+    }
+
+    #[test]
+    fn late_destination_survives_output_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("result");
+        let name = Some(path.to_str().unwrap().to_owned());
+        let mut out = Output::create(&name).unwrap();
+        out.writer().write_all(b"pending").unwrap();
+        std::fs::write(&path, b"created meanwhile").unwrap();
+        assert_eq!(out.commit().unwrap_err(), "Output file already exists");
+        assert_eq!(std::fs::read(path).unwrap(), b"created meanwhile");
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn dangling_output_symlink_is_not_a_free_filename() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("output");
+        std::os::unix::fs::symlink("missing", &path).unwrap();
+        let result = Output::create(&Some(path.to_str().unwrap().to_owned()));
+        assert_eq!(result.err().as_deref(), Some("Output file already exists"));
+        assert_eq!(std::fs::read_link(path).unwrap(), Path::new("missing"));
+    }
+
+    #[test]
+    fn oversized_key_stops_after_first_extra_byte() {
+        let input = [0; KEY_SIZE * 3];
+        let mut rest = &input[..];
+        assert_eq!(read_key_bytes(&mut rest).unwrap_err(), "Invalid key file size");
+        assert_eq!(rest.len(), input.len() - KEY_SIZE - 1);
+    }
+
+    #[test]
     fn salted_file_known_answers() {
         use std::process::{Command, Stdio};
 
@@ -1021,7 +982,7 @@ mod tests {
                 buf.copy_from_slice(&salt);
                 Ok(())
             }).unwrap();
-            let base = DWrap::new(&k, TAGLEN as u32, RHO, CAPACITY);
+            let base = DWrap::new(&k, TAGLEN as u32, RHO, CAPACITY).unwrap();
             run_pipeline(&plain[..], &mut wire, &base, &s, false).unwrap();
             assert_eq!(wire.len(), SALT_SIZE + size + TAGLEN * size.div_ceil(CHUNK).max(1));
             let actual = if size < 32 {
@@ -1038,7 +999,7 @@ mod tests {
             let mut input = &wire[..];
             let (k, s) = read_header(&mut input, || Ok(key)).unwrap();
             let mut decoded = Vec::new();
-            run_pipeline(input, &mut decoded, &DWrap::new(&k, TAGLEN as u32, RHO, CAPACITY), &s, true).unwrap();
+            run_pipeline(input, &mut decoded, &DWrap::new(&k, TAGLEN as u32, RHO, CAPACITY).unwrap(), &s, true).unwrap();
             assert_eq!(decoded, plain);
         }
         let expected = (0..=17)
@@ -1068,7 +1029,7 @@ mod tests {
     fn pipeline_stops_at_first_eof_and_produces_valid_ciphertext() {
         let key = [0x42u8; KEY_SIZE];
         let salt = [0x11u8; SALT_SIZE];
-        let base = DWrap::new(&key, TAGLEN as u32, RHO, CAPACITY);
+        let base = DWrap::new(&key, TAGLEN as u32, RHO, CAPACITY).unwrap();
 
         const C: usize = 8;
         for len in 0..=2 * C + 1 {
@@ -1087,7 +1048,7 @@ mod tests {
     fn pipeline_multi_chunk_roundtrip_and_midstream_auth_failure() {
         let key = [0x24u8; KEY_SIZE];
         let salt = [0x99u8; SALT_SIZE];
-        let base = DWrap::new(&key, TAGLEN as u32, RHO, CAPACITY);
+        let base = DWrap::new(&key, TAGLEN as u32, RHO, CAPACITY).unwrap();
 
         // 3 full chunks + tail to exercise multi-threaded ordering and permit reuse.
         let total = CHUNK * 3 + 12345;
@@ -1243,7 +1204,7 @@ mod shuttle_tests {
     const SALT: [u8; SALT_SIZE] = [0x5a; SALT_SIZE];
 
     fn base() -> DWrap {
-        DWrap::new(&[7u8; KEY_SIZE], TAGLEN as u32, RHO, CAPACITY)
+        DWrap::new(&[7u8; KEY_SIZE], TAGLEN as u32, RHO, CAPACITY).unwrap()
     }
 
     fn pt(len: usize) -> Vec<u8> {

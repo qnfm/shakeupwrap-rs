@@ -22,10 +22,10 @@ size_t suw_dwrap_align(void)
     return offsetof(struct align_probe, x);
 }
 
-void suw_dwrap_init(void *D, const uint8_t *k, unsigned int klen,
+int suw_dwrap_init(void *D, const uint8_t *k, unsigned int klen,
                     unsigned int taglen, unsigned int rho, unsigned int c)
 {
-    SHAKE_Wrap_Initialize((KeccakWidth1600_DWrapInstance *)D, rho, c, taglen, k, klen);
+    return SHAKE_Wrap_Initialize((KeccakWidth1600_DWrapInstance *)D, rho, c, taglen, k, klen);
 }
 
 void suw_dwrap_clone(void *dst, const void *src)

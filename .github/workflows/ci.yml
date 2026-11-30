@@ -57,11 +57,11 @@ jobs:
       - name: Native pipeline and file-format known-answer tests
         run: cargo test --release --locked
 
-      - name: Check outstanding jobs against the permit window
+      - name: Check pipeline schedules, including permit and error paths
         env:
           RUSTFLAGS: --cfg shuttle
           CARGO_TARGET_DIR: target/shuttle
-        run: cargo test --release --locked permit_window_recycles_and_closes_on_error
+        run: 'cargo test --release --locked shuttle_tests::'
 
       - name: Conformance tests
         run: SUW_BIN="$(pwd)/target/release/shakeupwrap-rs" bats tests

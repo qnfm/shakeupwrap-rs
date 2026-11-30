@@ -30,7 +30,10 @@ reader thread  ->  bounded crossbeam channel  ->  N worker threads  ->  ordered 
 Bounded channels provide back-pressure (memory stays bounded regardless of file
 size); workers each clone the keyed base and mutate only their own copy; the main
 thread reassembles results in sequence order and writes them. Output is atomic
-(temp file + rename) and refuses to overwrite an existing target. The design is
+(a staged file published without replacement) and refuses to overwrite even a
+target created during processing. Keys are staged the same way: if the
+filesystem cannot publish without replacement, the CLI fails instead of
+writing a partial file at the destination. The design is
 data-race-free by construction — no hand-written mutex/condvar machinery.
 
 ## Build

@@ -12,7 +12,7 @@ Two complementary layers:
 
 | Layer | Tool | Target | Result |
 |---|---|---|---|
-| Code-level property proofs | Kani 0.68.0, CBMC | Rust format, permit stock/retirement, EOF and header I/O; C initializer forwarding | 17 Rust harnesses and 3 C assertions pass |
+| Code-level property proofs | Kani 0.68.0, CBMC | Rust format, permit stock/retirement, EOF and header I/O; C initializer forwarding | 17 Rust harnesses and 4 C assertions pass |
 | Writer reorder logic (exhaustive) | `cargo test` | `writer_loop`, every arrival order × failure pattern, N ≤ 5 chunks | 3/3 pass |
 | Concurrency (schedule exploration) | Shuttle 0.9 | real `run_pipeline_with` + XKCP crypto, 8-byte chunks | 7/7 tests pass, no deadlock in explored schedules |
 | Protocol-level model (symbolic) | ProVerif | `verification/proverif/suw.pv`, `suw_nosalt.pv` | suw.pv: both queries TRUE; nosalt control: integrity FALSE (as designed); non-vacuity checks pass |
@@ -159,8 +159,11 @@ Observers at the `Write`, `Read`, and key-operation boundaries check ordering,
 including partial header I/O, failed key publication, and short input.
 Bats separately exercises the real pipe. This assumes a shared,
 coherent filesystem, no third party changing the key, and a complete header;
-it proves neither crash durability nor atomic visibility to unrelated readers
-on the `create_new` fallback path.
+it does not prove crash durability or filesystem implementation semantics.
+Both keys and completed outputs now use `persist_noclobber` on a sibling
+temporary file; there is no direct-write fallback at the destination. A
+native regression introduces a competing destination *after* output creation
+and checks that it survives commit and that the staging file is cleaned up.
 
 **XKCP compatibility is a build fact, not a protocol theorem.** Historical
 verification (`ea108ff`, XKCP `78477d2`) compiled a key-first initializer.
@@ -175,7 +178,7 @@ cryptographic security of the C implementation.
 
 `verification/shim_init.c` includes the production shim and replaces only the
 XKCP initializer with an observer compiled against that header. CBMC checks
-one call, both pointer identities, and the identity of all four scalar
+one call, return status propagation, both pointer identities, and the identity of all four scalar
 arguments with independent symbolic values (so even same-type swaps fail).
 This checks C call forwarding, not the internals of XKCP.
 
@@ -279,7 +282,7 @@ cargo build --release
 ~/.kani/kani-0.68.0/bin/cbmc -I third_party/xkcp/bin/x86-64/libXKCP.a.headers verification/shim_init.c
 SUW_BIN=$(pwd)/target/release/shakeupwrap-rs bats tests   # 28/28
 bash tests/interop/run_interop.sh                 # six sizes, both directions
-cargo test --release                              # 3 writer + 2 native pipeline tests + file KAT
+cargo test --release                              # native pipeline, file I/O, XKCP rejection, writer and KAT
 RUSTFLAGS="--cfg shuttle" CARGO_TARGET_DIR=target/shuttle \
   SUW_DFS_LIMIT=1000000 cargo test --release -- --nocapture   # shuttle: 7/7
 eval $(opam env --switch=default)

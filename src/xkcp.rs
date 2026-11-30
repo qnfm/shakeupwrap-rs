@@ -20,7 +20,7 @@ extern "C" {
         taglen: c_uint,
         rho: c_uint,
         c: c_uint,
-    );
+    ) -> c_int;
     fn suw_dwrap_clone(dst: *mut c_void, src: *const c_void);
     fn suw_dwrap_wrap(
         d: *mut c_void,
@@ -57,26 +57,30 @@ impl DWrap {
         NonNull::new(raw).unwrap_or_else(|| handle_alloc_error(layout))
     }
 
-    pub fn new(key: &[u8], taglen: u32, rho: u32, capacity: u32) -> Self {
+    pub fn new(key: &[u8], taglen: u32, rho: u32, capacity: u32) -> Result<Self, &'static str> {
+        let klen = c_uint::try_from(key.len()).map_err(|_| "key length exceeds XKCP limit")?;
         let size = unsafe { suw_dwrap_size() };
         let align = unsafe { suw_dwrap_align() };
         let layout = Layout::from_size_align(size, align).expect("invalid DWrap layout");
-        let ptr = Self::alloc_buf(layout);
-        unsafe {
-            suw_dwrap_init(
-                ptr.as_ptr() as *mut c_void,
-                key.as_ptr(),
-                key.len() as c_uint,
-                taglen as c_uint,
-                rho as c_uint,
-                capacity as c_uint,
-            );
-        }
-        DWrap {
-            ptr,
+        let instance = DWrap {
+            ptr: Self::alloc_buf(layout),
             layout,
             taglen: taglen as usize,
+        };
+        let status = unsafe {
+            suw_dwrap_init(
+                instance.ptr.as_ptr() as *mut c_void,
+                key.as_ptr(),
+                klen,
+                taglen,
+                rho,
+                capacity,
+            )
+        };
+        if status != 0 {
+            return Err("XKCP rejected DWrap initialization");
         }
+        Ok(instance)
     }
 
     /// Encrypt `plaintext` into `out` (which must be `plaintext.len() + taglen`).
