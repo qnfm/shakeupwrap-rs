@@ -5,6 +5,18 @@ on:
   pull_request:
 
 jobs:
+  code-proofs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y xsltproc
+      - run: cargo install --locked --version 0.68.0 kani-verifier && cargo kani setup
+      - run: cargo kani
+      - run: ~/.kani/kani-0.68.0/bin/cbmc -I third_party/xkcp/bin/x86-64/libXKCP.a.headers verification/shim_init.c
+
   build-test:
     name: build & test (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
@@ -27,15 +39,36 @@ jobs:
           submodules: recursive
 
       - name: Install build tooling
-        run: sudo apt-get update && sudo apt-get install -y xsltproc bats
+        run: sudo apt-get update && sudo apt-get install -y xsltproc bats z3
 
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Build (also builds libXKCP from the submodule)
         run: cargo build --release
 
+      - name: Check the shim against the pinned XKCP header
+        run: cc -std=c11 -Werror -fsyntax-only -I"third_party/xkcp/bin/$XKCP_TARGET/libXKCP.a.headers" c_shim/suw_ffi.c
+
+      - name: Check window induction and pipe ordering, including negative controls
+        run: |
+          results=$(z3 verification/reliability.smt2)
+          diff -u <(printf '%s\n' unsat unsat sat unsat sat) <(printf '%s\n' "$results")
+
+      - name: Native pipeline and file-format known-answer tests
+        run: cargo test --release --locked
+
+      - name: Check outstanding jobs against the permit window
+        env:
+          RUSTFLAGS: --cfg shuttle
+          CARGO_TARGET_DIR: target/shuttle
+        run: cargo test --release --locked permit_window_recycles_and_closes_on_error
+
       - name: Conformance tests
         run: SUW_BIN="$(pwd)/target/release/shakeupwrap-rs" bats tests
 
       - name: Cross-implementation interop (Rust <-> C reference)
         run: ./tests/interop/run_interop.sh
+
+      - name: Large file-format KATs through 2 GiB
+        if: matrix.arch == 'x86_64'
+        run: TMPDIR="$RUNNER_TEMP" python3 tests/kat/large.py tests/interop/cref/cref-kat target/release/shakeupwrap-rs --replay

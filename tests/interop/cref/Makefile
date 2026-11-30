@@ -24,7 +24,10 @@ $(XKCP_LIB):
 $(BIN): $(SRCS) $(XKCP_LIB)
 	$(CC) $(CFLAGS) -I . -I $(XKCP_HDRS) $(SRCS) $(XKCP_LIB) $(LDLIBS) -o $@
 
+cref-kat: $(SRCS) suw.h kat_entropy.c $(XKCP_LIB)
+	$(CC) $(CFLAGS) -I . -I $(XKCP_HDRS) $(SRCS) kat_entropy.c $(XKCP_LIB) $(LDLIBS) -Wl,--wrap=getentropy -o $@
+
 clean:
-	rm -f $(BIN)
+	rm -f $(BIN) cref-kat
 
 .PHONY: all clean
