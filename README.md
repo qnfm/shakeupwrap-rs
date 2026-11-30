@@ -64,7 +64,11 @@ shakeupwrap-rs -d -k KEYFILE [-o OUTFILE] < ciphertext
 
 Input is read from stdin; output goes to stdout unless `-o` is given. The key
 file is created atomically on encryption (it must not already exist) and read on
-decryption. Direct pipeline chaining works out of the box:
+decryption. With `-o`, output is written back to disk incrementally (64 MiB
+windows) and evicted from the page cache, so dirty memory stays bounded and
+filesystem write errors abort the run immediately instead of surfacing at the
+final `fsync`; the file is only published after a successful `fsync`. Direct
+pipeline chaining works out of the box:
 
 ```sh
 cat file | shakeupwrap-rs -e -k KEYFILE | shakeupwrap-rs -d -k KEYFILE

@@ -705,10 +705,117 @@ fn publish(file: NamedTempFile, path: &Path, kind: &str) -> Result<(), String> {
     })
 }
 
+/// Dirty output bytes allowed to accumulate before writeback is forced.
+const WRITEBACK_WINDOW: u64 = 64 * 1024 * 1024;
+
+/// Output file that pushes data to disk incrementally instead of leaving the
+/// whole stream in the page cache until the final `fsync`. Each full window is
+/// submitted for writeback; the previous window is then awaited and evicted.
+/// This keeps dirty memory bounded (~2 windows) and reports writeback errors
+/// (e.g. ENOSPC/EIO/ENOMEM from the filesystem) as soon as they happen rather
+/// than after the entire input has been consumed. The final `sync_all` is still
+/// required for durability (metadata and device cache).
+struct StagedOutput {
+    file: NamedTempFile,
+    window: u64,
+    written: u64,
+    submitted: u64,
+    settled: u64,
+    incremental: bool,
+}
+
+impl StagedOutput {
+    fn new(file: NamedTempFile, window: u64) -> Self {
+        StagedOutput {
+            file,
+            window,
+            written: 0,
+            submitted: 0,
+            settled: 0,
+            incremental: cfg!(target_os = "linux"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn writeback(&mut self) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+
+        fn range(fd: i32, off: u64, len: u64, flags: libc::c_uint) -> io::Result<()> {
+            if unsafe { libc::sync_file_range(fd, off as i64, len as i64, flags) } == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        }
+
+        let fd = self.file.as_file().as_raw_fd();
+        let r = range(fd, self.submitted, self.written - self.submitted, libc::SYNC_FILE_RANGE_WRITE)
+            .and_then(|()| {
+                if self.submitted > self.settled {
+                    range(
+                        fd,
+                        self.settled,
+                        self.submitted - self.settled,
+                        libc::SYNC_FILE_RANGE_WAIT_BEFORE
+                            | libc::SYNC_FILE_RANGE_WRITE
+                            | libc::SYNC_FILE_RANGE_WAIT_AFTER,
+                    )?;
+                    unsafe {
+                        libc::posix_fadvise(
+                            fd,
+                            self.settled as i64,
+                            (self.submitted - self.settled) as i64,
+                            libc::POSIX_FADV_DONTNEED,
+                        );
+                    }
+                }
+                Ok(())
+            });
+        match r {
+            Ok(()) => {
+                self.settled = self.submitted;
+                self.submitted = self.written;
+                Ok(())
+            }
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::EINVAL | libc::ENOSYS | libc::ESPIPE | libc::EOPNOTSUPP)
+                ) =>
+            {
+                // Not supported here; fall back to the final fsync alone.
+                self.incremental = false;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn writeback(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Write for StagedOutput {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.file.write(buf)?;
+        self.written += n as u64;
+        if self.incremental && self.written - self.submitted >= self.window {
+            self.writeback()?;
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
 enum Output {
     Stdout(BufWriter<io::Stdout>),
     File {
-        w: BufWriter<NamedTempFile>,
+        w: BufWriter<StagedOutput>,
         final_path: PathBuf,
     },
 }
@@ -727,7 +834,7 @@ impl Output {
                 let f = staged_file(&final_path)
                     .map_err(|e| format!("cannot create output: {e}"))?;
                 Ok(Output::File {
-                    w: BufWriter::new(f),
+                    w: BufWriter::new(StagedOutput::new(f, WRITEBACK_WINDOW)),
                     final_path,
                 })
             }
@@ -746,7 +853,8 @@ impl Output {
             Output::Stdout(mut w) => w.flush().map_err(|e| format!("output flush failed: {e}")),
             Output::File { w, final_path } => {
                 let f = w.into_inner()
-                    .map_err(|e| format!("output flush failed: {}", e.error()))?;
+                    .map_err(|e| format!("output flush failed: {}", e.error()))?
+                    .file;
                 f.as_file().sync_all()
                     .map_err(|e| format!("output sync failed: {e}"))?;
                 publish(f, &final_path, "Output")
@@ -954,6 +1062,20 @@ mod tests {
         let result = Output::create(&Some(path.to_str().unwrap().to_owned()));
         assert_eq!(result.err().as_deref(), Some("Output file already exists"));
         assert_eq!(std::fs::read_link(path).unwrap(), Path::new("missing"));
+    }
+
+    #[test]
+    fn staged_output_writes_back_incrementally() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut out = StagedOutput::new(NamedTempFile::new_in(dir.path()).unwrap(), 4096);
+        let data: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        for piece in data.chunks(1000) {
+            out.write_all(piece).unwrap();
+        }
+        assert!(out.incremental, "writeback unexpectedly disabled");
+        assert!(out.settled > 0 && out.settled <= out.submitted);
+        assert!(out.written - out.submitted < 4096);
+        assert_eq!(std::fs::read(out.file.path()).unwrap(), data);
     }
 
     #[test]
